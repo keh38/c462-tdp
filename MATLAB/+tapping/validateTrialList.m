@@ -16,6 +16,19 @@ function report = validateTrialList(jsonPath)
 %   the record's RangeFrac bound, and (HoldRamp) ordered ramp indices within the
 %   stream. Parameter values outside the suggested ranges are NOT errors.
 %
+%   Silent tails (PacerSilentTail / DistractorSilentTail, optional, default 0):
+%   each must be a non-negative integer no larger than its stream. The pacer's
+%   length is numel(PacerIntervals). The distractor's is the number of its
+%   elements that actually play: DistractorIntervals looped (or truncated) over
+%   the pacer from LeadIn + Offset, as the HTS plays it (private
+%   distractorOnsets). A tail equal to the length is legal: the stream is silent.
+%
+%   Tap-evoked pathway (optional): TapEvokedAudioEnabled must be true or false
+%   (absent = false; a numeric 0/1 is an error, since the contract says boolean).
+%   TapEvokedAudioDelay must be a non-negative integer (absent = 0). A nonzero
+%   delay with the pathway off is an error: the delay would have no effect, so it
+%   is probably an authoring mistake.
+%
 %   This gate is errors-only on purpose. "Valid but perhaps unintended" cases
 %   (e.g. a distractor loop that rotates against the pacer) are NOT malformity -
 %   there is nothing to fail on - so they belong to the preview, not here.
@@ -96,6 +109,36 @@ function report = validateTrialList(jsonPath)
         end
         if isfinite(li) && isfinite(of) && (li + of) < 0
             errors{end+1} = sprintf('%s: LeadIn+Offset < 0 - distractor would start before t=0', who); %#ok<AGROW>
+        end
+
+        % --- silent tails: integer counts, at most the stream's length. The
+        % distractor's length is its elements that play, looped/truncated over the
+        % pacer. A bound is only checked when its stream is well-formed (the
+        % stream's own errors are reported above).
+        pacOk = ~isempty(pac) && all(isfinite(pac)) && all(pac > 0);
+        disOk = all(isfinite(dis)) && all(dis > 0) && isfinite(li) && isfinite(of);
+        nPac = Inf;  nDis = Inf;
+        if pacOk, nPac = numel(pac); end
+        if pacOk && disOk, nDis = numel(distractorOnsets(dis, pac, li + of)); end
+        errors = [errors, checkCount(t, 'PacerSilentTail', nPac, 'pacer intervals', who)]; %#ok<AGROW>
+        errors = [errors, checkCount(t, 'DistractorSilentTail', nDis, 'distractor elements that play', who)]; %#ok<AGROW>
+
+        % --- tap-evoked pathway: Enabled is a boolean; Delay is a count of pacer
+        % stimuli, and a nonzero Delay with the pathway off is an error.
+        en = false;
+        if isstruct(t) && isfield(t, 'TapEvokedAudioEnabled') && ~isempty(t.TapEvokedAudioEnabled)
+            x = t.TapEvokedAudioEnabled;
+            if islogical(x) && isscalar(x)
+                en = x;
+            else
+                errors{end+1} = sprintf('%s: TapEvokedAudioEnabled must be true or false', who); %#ok<AGROW>
+                en = true;   % unknown: don't also report the delay as having no effect
+            end
+        end
+        errors = [errors, checkCount(t, 'TapEvokedAudioDelay', Inf, '', who)]; %#ok<AGROW>
+        dl = getScalar(t, 'TapEvokedAudioDelay', 0);
+        if ~en && isfinite(dl) && dl > 0
+            errors{end+1} = sprintf('%s: TapEvokedAudioDelay = %g but TapEvokedAudioEnabled is false - the delay has no effect', who, dl); %#ok<AGROW>
         end
 
         % --- enums must be in their legal sets
@@ -212,6 +255,19 @@ function errs = checkDrift(d, iv, pat, who, name, patName)
                 errs{end+1} = sprintf('%s: Direction = "%s" is not in {Faster, Slower}', rwho, dirn); %#ok<AGROW>
             end
         end
+    end
+end
+
+function errs = checkCount(t, f, maxN, what, who)
+% An optional count field (a *SilentTail, TapEvokedAudioDelay). Absent = 0. Otherwise a non-negative
+% integer no larger than maxN (equal is legal: the whole stream is silent).
+    errs = {};
+    if ~isstruct(t) || ~isfield(t, f) || isempty(t.(f)), return; end
+    x = t.(f);
+    if ~isnumeric(x) || ~isscalar(x) || ~isfinite(x) || x < 0 || x ~= floor(x)
+        errs{end+1} = sprintf('%s: %s must be a non-negative integer', who, f);
+    elseif x > maxN
+        errs{end+1} = sprintf('%s: %s = %d exceeds the %d %s', who, f, x, maxN, what);
     end
 end
 
