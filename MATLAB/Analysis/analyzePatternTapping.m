@@ -4,10 +4,23 @@ function R = analyzePatternTapping(jsonFile, options)
 %   R = analyzePatternTapping(jsonFile)
 %   R = analyzePatternTapping(jsonFile, Window_s=...)
 %
-%  jsonFile is the path to a serialized TappingTrial (see TappingTrial.cs). The
-%  matching TapStreamer recording is the same path with .json -> .wav:
-%     channel 1 = tap sensor
+%  jsonFile is the path to a trial file the HTS wrote (<run>-TrialNNN.json: since the
+%  C462.Tapping engine, a TrialRecord; before it, a TappingTrialData). The matching
+%  Stimulus-card recording is the same path with .json -> .wav:
+%     channel 1 = tap sensor (the piezo, when there is one)
 %     channel 2 = pattern-element onset pulses (1 kHz loopback fiducials)
+%
+%  TAP SOURCE. The trial's tapSource says what the participant tapped with:
+%     Piezo       taps detected on channel 1, offline (hts.analyzeTaps, as before), or
+%                 with PiezoTaps="engine" as the HTS detected them live (the taps that
+%                 drove any tap-evoked sound)
+%     Controller  button presses: their PC times from <run>-logs\<trial>.taps.csv,
+%                 placed on this WAV by the capture's packet table (<trial>.packets.csv,
+%                 tapping.packetClockMap: the same mapping as the HTS's calibration). The tap
+%                 time is the press's registration (decision 8); ControllerOffset=
+%                 "calibration" adds the calibrated press-to-piezo-dip offset instead.
+%                 Whatever controller was used: its timing is in the logs, not here.
+%  Older files without tapSource are taken as Piezo. See tapping.trialTapTimes.
 %
 %  The trial's PacerPattern field is the sequence of intervals that is tiled to
 %  build the repeating pacer pattern. Its LENGTH, N, is the number of stimulus
@@ -21,16 +34,23 @@ function R = analyzePatternTapping(jsonFile, options)
 %     bottom    : full waveform, tap and pulse overplotted (both normalized to
 %                 the peak tap amplitude), light vertical onset markers, ~half
 %                 the previous height
-%     top-left  : tap-template summary (unchanged)
+%     top-left  : piezo (offline): tap-template summary (unchanged); otherwise the
+%                 asynchrony histogram (tap re pulse), with the tap source
 %     top-right : folded tap raster, one row per repeat, time increasing upward
 %
 %  Name-Value options:
-%    Window_s - per-pulse match half-width in seconds; 0 => IPI/2 (default 0)
+%    Window_s         - per-pulse match half-width in seconds; 0 => IPI/2 (default 0)
+%    TapSource        - "auto" (the trial's), "piezo" or "controller" (default "auto")
+%    PiezoTaps        - "wav" (detect offline, default) or "engine" (the HTS's live detections)
+%    ControllerOffset - "none" (press registration, default) or "calibration"
 
 %% ---- 0. Arguments ----------------------------------------------------------
 arguments
     jsonFile {mustBeTextScalar}
     options.Window_s (1,1) {mustBeNumeric} = 0     % half-width (s); 0 => IPI/2
+    options.TapSource (1,1) string {mustBeMember(options.TapSource, ["auto", "piezo", "controller"])} = "auto"
+    options.PiezoTaps (1,1) string {mustBeMember(options.PiezoTaps, ["wav", "engine"])} = "wav"
+    options.ControllerOffset (1,1) string {mustBeMember(options.ControllerOffset, ["none", "calibration"])} = "none"
 end
 jsonFile = char(jsonFile);
 
@@ -65,8 +85,22 @@ pulse = X(:, 2);
 pulseTimes = hts.detectAudioPulses(pulse, 'Fs', fs, 'minInterval', min(trial.PacerPattern));
 pulseTimes = sort(pulseTimes(:));
 
-[tapTime, tapAmplitude, template] = hts.analyzeTaps(tap, fs);
-tapTime = sort(tapTime(:));
+T = tapping.trialTapTimes(jsonFile, s, fs, struct( ...
+    'TapSource', options.TapSource, ...
+    'PiezoTaps', ternary(options.PiezoTaps == "engine", "engine", "none"), ...
+    'ControllerOffset', options.ControllerOffset));
+template = [];
+if strcmp(T.source, 'Piezo') && strcmp(T.from, 'none')      % piezo, detected offline (as before)
+    [tapTime, tapAmplitude, template] = hts.analyzeTaps(tap, fs);
+    [tapTime, order] = sort(tapTime(:));
+    tapAmplitude = tapAmplitude(:);
+    tapAmplitude = tapAmplitude(order);
+    T.from = 'wav';
+    T.note = 'piezo taps detected offline (hts.analyzeTaps)';
+else
+    tapTime = T.time;
+    tapAmplitude = T.amplitude;
+end
 
 nP = numel(pulseTimes);
 
@@ -134,6 +168,7 @@ else
     leadCycles = 0;
 end
 
+fprintf('Taps: %s (%s).\n', T.source, T.note);
 fprintf(['%d pulses, %d taps, %d responded (%.0f%%). ', ...
          'Pattern: %d elements/repeat, %d repeats; ', ...
          'nominal period %.3f s (intervals read as %s), measured %.3f s; ', ...
@@ -151,7 +186,12 @@ R.tapTime           = tapTime;
 R.tapAmplitude      = tapAmplitude;
 R.latency           = latency;              % nP x 1, tap re pulse (NaN = no response)
 R.tapIndexForPulse  = tapIdx;               % nP x 1, index into tapTime
-R.template          = template;
+R.template          = template;             % [] unless piezo taps were detected offline
+R.tapSource         = T.source;             % 'Piezo' | 'Controller'
+R.tapTimesFrom      = T.from;               % 'wav' | 'engine' | 'logs'
+R.tapNote           = T.note;
+R.readGapUs         = T.readGapUs;          % presses: reader gap before each (us); NaN for piezo
+R.controllerOffsetMs = T.offsetMs;          % added to presses (0 = registration)
 R.patternLength     = N;                    % elements per repeat
 R.cycleRow          = cycleRow;             % nP x 1, repeat index per pulse
 R.cycleTapX         = cycleTapX;            % nP x 1, tap time re repeat onset (NaN = none)
@@ -179,8 +219,12 @@ end
 % (~1/4 of the figure = about half its previous height).
 tOuter = tiledlayout(fig, 4, 2, 'TileSpacing', 'compact', 'Padding', 'compact');
 
-axTL = nexttile(tOuter, 1, [3 1]);           % top-left: template (unchanged)
-hts.plotTapTemplate(axTL, R.template);
+axTL = nexttile(tOuter, 1, [3 1]);           % top-left: template, or asynchronies
+if ~isempty(R.template)
+    hts.plotTapTemplate(axTL, R.template);
+else
+    drawAsynchronies(axTL, R);
+end
 
 axRas = nexttile(tOuter, 2, [3 1]);          % top-right: folded raster
 drawRaster(axRas, R);
@@ -198,7 +242,11 @@ function drawWaveform(ax, R)
 % tap amplitude; light vertical lines mark detected onsets.
 
 t = (0:numel(R.tap)-1).' / R.fs;
-m = max(abs(R.tap)) + eps;                    % normalize BOTH channels to peak tap
+if strcmp(R.tapSource, 'Piezo')
+    m = max(abs(R.tap)) + eps;                % normalize BOTH channels to peak tap
+else
+    m = max(abs(R.pulse)) + eps;              % presses: channel 1 may hold no taps at all
+end
 tapN   = R.tap   / m;
 pulseN = R.pulse / m;
 
@@ -219,10 +267,10 @@ xlabel(ax, 'time (s)');
 ylabel(ax, 'norm. amplitude');
 title(ax, 'Recording with detected pulses and taps');
 
-hTap.DisplayName = 'tap';
+hTap.DisplayName = ternary(strcmp(R.tapSource, 'Piezo'), 'tap', 'line-in L');
 hPul.DisplayName = 'pulse';
 hPO.DisplayName  = 'pulse onset';
-hTO.DisplayName  = 'tap onset';
+hTO.DisplayName  = ternary(strcmp(R.tapSource, 'Piezo'), 'tap onset', 'press');
 legend(ax, [hTap hPul hPO hTO], 'Location', 'northeastoutside', 'Box', 'off');
 end
 
@@ -274,6 +322,40 @@ xlim(ax, xl);
 xlabel(ax, 'tap time re: repeat onset (s)');
 ylabel(ax, 'pattern repeat #');
 title(ax, 'Tap raster (folded by pattern repeat)');
+grid(ax, 'on');
+end
+
+
+% ============================================================================
+function drawAsynchronies(ax, R)
+% Asynchrony (tap re its pulse) histogram, for taps without a piezo template:
+% controller presses, or piezo taps as the engine detected them.
+
+a = 1000 * R.latency(~isnan(R.latency));     % ms
+if isempty(a)
+    text(ax, 0.5, 0.5, 'no responses', 'HorizontalAlignment', 'center', 'Units', 'normalized');
+    axis(ax, 'off');
+    return;
+end
+edges = floor(min(a)) - 1 : 2 : ceil(max(a)) + 1;
+if numel(edges) < 3, edges = [min(a) - 1, max(a) + 1]; end
+histogram(ax, a, edges, 'FaceColor', [0.35 0.35 0.55], 'EdgeColor', 'w');
+xline(ax, 0, 'Color', [0.85 0.55 0.25], 'LineWidth', 1);
+xline(ax, median(a), '--', 'Color', [0.15 0.15 0.15]);
+xlabel(ax, 'asynchrony, tap re pulse (ms)');
+ylabel(ax, 'count');
+src = R.tapSource;
+if strcmp(src, 'Controller')
+    src = sprintf('Controller presses (%s)', ternary(R.controllerOffsetMs == 0, 'registration', ...
+        sprintf('+%.2f ms calibration offset', R.controllerOffsetMs)));
+    g = R.readGapUs(~isnan(R.readGapUs));
+    if ~isempty(g)
+        src = sprintf('%s, reader gap max %.0f us', src, max(g));
+    end
+else
+    src = 'Piezo taps (engine)';
+end
+title(ax, {sprintf('Asynchrony: median %.1f ms, SD %.1f ms', median(a), std(a)), src});
 grid(ax, 'on');
 end
 

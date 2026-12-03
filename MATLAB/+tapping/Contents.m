@@ -1,4 +1,4 @@
-% TAPPING  Shared primitives for building tapping trial lists.
+% TAPPING  Shared primitives for building tapping trial lists, and for reading what the HTS recorded.
 %
 %   Vector primitives (produce/transform interval vectors):
 %     drawFromSet        - draw n values from a set (replace, weights optional)
@@ -26,6 +26,10 @@
 %     previewList        - run-scale table: one row per trial (order, balance)
 %     previewTrial       - per-trial view: onset times, jitter, drift, profiles
 %     patternLength      - a stream's period (empty pattern = full length)
+%
+%   Recorded trials (the HTS's trial files, WAVs and <run>-logs):
+%     trialTapTimes      - a trial's taps in seconds on its data WAV, piezo or controller
+%     packetClockMap     - PC time (us) to capture sample, from a capture's .packets.csv
 %
 %   Add the folder CONTAINING +tapping to the path (not +tapping itself),
 %   then call as tapping.drawFromSet(...), tapping.previewTrial(...), etc.
