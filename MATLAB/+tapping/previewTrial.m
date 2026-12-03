@@ -15,7 +15,12 @@ function fig = previewTrial(trial)
 %        labelled with the stimulus (A/B) in that role this trial. The
 %        distractor lane shows its pre-delay decomposed into LeadIn (shared
 %        with the pacer) and Offset (the distractor's additional phase).
+%        The distractor is looped/truncated over the pacer as the HTS plays
+%        it. Silent-tail elements (PacerSilentTail / DistractorSilentTail) are
+%        drawn faint and dotted: the clock runs through them, but they make no
+%        sound. The distractor's tail counts its looped elements.
 %     2  Pacer interval (ms) vs element index - flat line + scatter = jitter.
+%        A pacer silent tail is shaded grey.
 %        For a drifted pacer (PacerDrift present) the panel also shades the
 %        steady lead-in (grey) and each hold-and-ramp ramp (amber), draws the
 %        RangeFrac bound (dotted) and base interval (dashed), and the title
@@ -34,6 +39,8 @@ offset  = double(getField(trial, 'Offset', 0));
 tag     = char(string(getField(trial, 'Tag', '')));
 profiles = asProfileList(getField(trial, 'ParameterProfiles', {}));
 pDrift  = asDrift(getField(trial, 'PacerDrift', []));
+pTail   = double(getField(trial, 'PacerSilentTail', 0));
+dTail   = double(getField(trial, 'DistractorSilentTail', 0));
 dDrift  = asDrift(getField(trial, 'DistractorDrift', []));
 
 N = numel(pacerIv);
@@ -58,16 +65,15 @@ distLabel  = sprintf('Distractor (%c)', distLetter);
 pacerOnset = [0, cumsum(pacerIv(1:end-1))];   % 1xN, element i onset (pacer at t=0)
 totalDur   = sum(pacerIv);
 
-dOn = [];
-M = numel(distIv);
-if M > 0
-    t = leadIn + offset;  j = 0;
-    while t < totalDur
-        dOn(end+1) = t;                          %#ok<AGROW>
-        t = t + distIv(mod(j, M) + 1);
-        j = j + 1;
-    end
-end
+% Distractor elements that start before the pacer ends, looped/truncated.
+dOn = distractorOnsets(distIv, pacerIv, leadIn + offset);
+
+% ---- silent tails: the last *SilentTail elements of each stream are silent ---
+% Clamped so an invalid count still previews; validateTrialList rejects it.
+pTail = min(max(round(pTail(1)), 0), N);
+dTail = min(max(round(dTail(1)), 0), numel(dOn));
+pAud  = N - pTail;              % audible pacer elements
+dAud  = numel(dOn) - dTail;     % audible distractor elements
 
 % ---- time axis: seconds for long trials, ms for short -------------------
 if totalDur >= 10000
@@ -106,16 +112,28 @@ if offset ~= 0
     labelSpan(ax, leadIn*sc, (leadIn+offset)*sc, bandLo, sprintf('Offset %g ms', offset), cOff*0.7);
 end
 
-plotTicks(ax, pacerOnset*sc, yP, h, cPacer);        % pacer at its onset times
+plotTicks(ax, pacerOnset(1:pAud)*sc, yP, h, cPacer);          % pacer, audible
+if pTail > 0                                                    % pacer, silent tail
+    plotTicks(ax, pacerOnset(pAud+1:end)*sc, yP, h, faded(cPacer), ':');
+    labelTail(ax, pacerOnset(pAud+1)*sc, yP + h, pTail, cPacer);
+end
 if ~isempty(dOn)
-    plotTicks(ax, dOn*sc, yD, h, cDist);            % distractor at its onset times
+    plotTicks(ax, dOn(1:dAud)*sc, yD, h, cDist);                % distractor, audible
+    if dTail > 0                                                % distractor, silent tail
+        plotTicks(ax, dOn(dAud+1:end)*sc, yD, h, faded(cDist), ':');
+        labelTail(ax, dOn(dAud+1)*sc, yD + h, dTail, cDist);
+    end
 end
 
 ylim(ax, [-0.6 1.6]);
 yticks(ax, [0 1]); yticklabels(ax, {distLabel, pacerLabel});
 xlim(ax, [0 totalDur*sc]);
 xlabel(ax, sprintf('time (%s)', tUnit));
-title(ax, 'onsets', 'FontWeight', 'normal');
+if pTail > 0 || dTail > 0
+    title(ax, 'onsets (dotted = silent tail)', 'FontWeight', 'normal');
+else
+    title(ax, 'onsets', 'FontWeight', 'normal');
+end
 hold(ax, 'off');
 
 % ---- Panel 2: pacer interval values (the jitter view, index-space) ------
@@ -128,6 +146,12 @@ plot(ax, 1:N, pacerIv, '-o', 'Color', cPacer, ...
      'MarkerFaceColor', cPacer, 'MarkerSize', 4, 'LineWidth', 1);
 if isempty(pDrift)
     yline(ax, mean(pacerIv), '--', 'Color', [cPacer 0.6]);
+end
+if pTail > 0                            % the silent tail, behind the data
+    yl = ylim(ax);
+    uistack(drawSpan(ax, pAud + 0.5, N + 0.5, yl(1), yl(2), [0.60 0.60 0.60], 0.18), 'bottom');
+    ylim(ax, yl);
+    ttl = sprintf('%s - last %d silent', ttl, pTail);
 end
 ylabel(ax, 'ms');
 title(ax, ttl, 'FontWeight', 'normal', 'Interpreter', 'none');
@@ -240,19 +264,32 @@ function L = asStructList(x)
     end
 end
 
-function plotTicks(ax, x, yc, h, c)
+function plotTicks(ax, x, yc, h, c, style)
 % Vertical ticks at each x centred on yc, half-height h, as ONE line object.
+    if nargin < 6, style = '-'; end
+    if isempty(x), return; end
     n = numel(x);
     xs = reshape([x(:)'; x(:)'; nan(1, n)], 1, []);
     ys = reshape([repmat(yc - h, 1, n); repmat(yc + h, 1, n); nan(1, n)], 1, []);
-    plot(ax, xs, ys, '-', 'Color', c, 'LineWidth', 1.5);
+    plot(ax, xs, ys, style, 'Color', c, 'LineWidth', 1.5);
 end
 
-function drawSpan(ax, x0, x1, ylo, yhi, c, a)
+function c = faded(c)
+% A lighter version of colour c, for silent-tail elements.
+    c = c + 0.6 * (1 - c);
+end
+
+function labelTail(ax, x, y, n, c)
+% "silent tail (n)" just above a lane, starting at the tail's first onset.
+    text(ax, x, y + 0.04, sprintf('silent tail (%d)', n), 'Color', c, 'FontSize', 8, ...
+         'HorizontalAlignment', 'left', 'VerticalAlignment', 'bottom', 'Interpreter', 'none');
+end
+
+function p = drawSpan(ax, x0, x1, ylo, yhi, c, a)
 % Shaded band [x0 x1] over [ylo yhi], no edge. Handles reversed x gracefully.
     xl = min(x0, x1); xr = max(x0, x1);
-    patch(ax, [xl xr xr xl], [ylo ylo yhi yhi], c, ...
-          'FaceAlpha', a, 'EdgeColor', 'none');
+    p = patch(ax, [xl xr xr xl], [ylo ylo yhi yhi], c, ...
+              'FaceAlpha', a, 'EdgeColor', 'none');
 end
 
 function labelSpan(ax, x0, x1, ybase, str, c)
