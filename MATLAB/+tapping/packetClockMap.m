@@ -3,6 +3,7 @@ function M = packetClockMap(packetsCsv)
 %
 %   M = tapping.packetClockMap(packetsCsv)
 %   s = M.sample(us)          % fractional sample(s) of the capture; NaN in a gap left by a step
+%   us = M.us(s)              % the inverse: the PC time a capture sample falls on
 %
 %  A port of C462.Tapping's PacketClockMap (TapCalibrationAnalysis.cs), itself Carter's map_presses.py
 %  ClockMap, so a controller press (its press_us in <trial>.taps.csv) lands on the data WAV exactly where
@@ -17,7 +18,7 @@ function M = packetClockMap(packetsCsv)
 %  with one slope.
 %
 %  Fields: usPerSample, intercepts (one per segment), starts (each segment's first sample, from 0),
-%  steps ([sample, ms] per step), sample (function handle). Samples count from 0, as in the capture
+%  steps ([sample, ms] per step), sample and us (function handles). Samples count from 0, as in the capture
 %  (sample k is at time k/fs in the WAV).
 
 Rate = 48000;
@@ -79,6 +80,15 @@ end
 
 M = struct('usPerSample', slope, 'intercepts', icpt(:)', 'starts', starts(:)', 'steps', steps);
 M.sample = @(us) mapSample(M, us);
+M.us = @(s) mapUs(M, s);
+end
+
+
+function us = mapUs(M, s)
+% The PC time a sample falls on, by its segment's line.
+icpt = M.intercepts(:);
+k = max(1, arrayfun(@(x) sum(M.starts <= x), s(:)));
+us = reshape(icpt(k) + M.usPerSample * s(:), size(s));
 end
 
 
